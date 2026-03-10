@@ -1,0 +1,733 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Swift with the Sun</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background:#0f172a; display:flex; flex-direction:column; align-items:center; justify-content:center; min-height:100vh; font-family:Arial,sans-serif; }
+canvas { border-radius:14px; box-shadow:0 24px 64px rgba(0,0,0,.7); display:block; }
+.hint { color:#475569; font-size:13px; margin-top:10px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hint">Arrow keys to move &nbsp;·&nbsp; Click or Space to pick up food &amp; serve</div>
+<script>
+// ── Canvas setup ──────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const W = 820, H = 580;
+canvas.width = W; canvas.height = H;
+
+const UI_H      = 64;
+const COUNTER_Y = 215;
+const SHELF_Y   = 500;
+const CUST_Y    = 150;
+const SLOTS     = [105, 260, 415, 570, 725];
+const MAX_CARRY = 3;
+const GAME_TIME = 90000; // 1.5 minutes
+
+// ── Theme definitions ─────────────────────────────────────────────────────────
+const THEMES = {
+  breakfast: {
+    key:'breakfast', name:'Sunrise Appetite', sub:'Breakfast', icon:'🌅',
+    cardBg:'#7c2d12', accent:'#f97316',
+    floor:'#fde8c8', floor2:'#f0c890', wall:'#fff7ed', wall2:'#fed7aa',
+    cnt:'#92400e', cnt2:'#b45309',
+    foods:{
+      egg:    {emoji:'🍳', label:'EGG',    bg:'#fef9c3', border:'#ca8a04', glow:'#fde047'},
+      wafer:  {emoji:'🧇', label:'WAFER',  bg:'#fef3c7', border:'#d97706', glow:'#fbbf24'},
+      apple:  {emoji:'🍎', label:'APPLE',  bg:'#fee2e2', border:'#dc2626', glow:'#f87171'},
+      orange: {emoji:'🍊', label:'ORANGE', bg:'#ffedd5', border:'#ea580c', glow:'#fb923c'},
+    }
+  },
+  lunch: {
+    key:'lunch', name:'Sunhigh Enthusiasm', sub:'Lunch', icon:'☀️',
+    cardBg:'#14532d', accent:'#22c55e',
+    floor:'#d1fae5', floor2:'#a7f3d0', wall:'#f0fdf4', wall2:'#bbf7d0',
+    cnt:'#065f46', cnt2:'#047857',
+    foods:{
+      pizza:    {emoji:'🍕', label:'PIZZA', bg:'#fef3c7', border:'#d97706', glow:'#fbbf24'},
+      spaghetti:{emoji:'🍝', label:'PASTA', bg:'#ffedd5', border:'#c2410c', glow:'#fb923c'},
+      salad:    {emoji:'🥗', label:'SALAD', bg:'#d1fae5', border:'#059669', glow:'#34d399'},
+    }
+  },
+  dinner: {
+    key:'dinner', name:'Sunset Delicacy', sub:'Dinner', icon:'🌇',
+    cardBg:'#3b0764', accent:'#a855f7',
+    floor:'#e9d5ff', floor2:'#c4b5fd', wall:'#f3e8ff', wall2:'#ddd6fe',
+    cnt:'#4c1d95', cnt2:'#6d28d9',
+    foods:{
+      burger: {emoji:'🍔', label:'BURGER',  bg:'#fef3c7', border:'#b45309', glow:'#f59e0b'},
+      noodles:{emoji:'🍜', label:'NOODLES', bg:'#ffedd5', border:'#c2410c', glow:'#fb923c'},
+      sushi:  {emoji:'🍱', label:'SUSHI',   bg:'#dbeafe', border:'#1d4ed8', glow:'#60a5fa'},
+    }
+  },
+  dessert: {
+    key:'dessert', name:'Sugary Sweets', sub:'Dessert', icon:'🍰',
+    cardBg:'#831843', accent:'#ec4899',
+    floor:'#fce7f3', floor2:'#fbcfe8', wall:'#fdf2f8', wall2:'#fbcfe8',
+    cnt:'#9d174d', cnt2:'#be185d',
+    foods:{
+      cake:    {emoji:'🍰', label:'CAKE',      bg:'#fce7f3', border:'#db2777', glow:'#f472b6'},
+      icecream:{emoji:'🍦', label:'ICE CREAM', bg:'#dbeafe', border:'#2563eb', glow:'#93c5fd'},
+      donut:   {emoji:'🍩', label:'DONUT',     bg:'#ffedd5', border:'#ea580c', glow:'#fb923c'},
+    }
+  },
+};
+const THEME_LIST = ['breakfast','lunch','dinner','dessert'];
+
+// ── Leaderboard (localStorage) ────────────────────────────────────────────────
+function lsKey(themeKey){ return 'swiftWithSun_' + themeKey; }
+function loadBoard(themeKey){
+  try { return JSON.parse(localStorage.getItem(lsKey(themeKey))) || []; } catch { return []; }
+}
+function saveBoard(themeKey, name, servedCount){
+  const board = loadBoard(themeKey);
+  const clean = (name.trim() || 'CHEF').slice(0,12).toUpperCase();
+  const existing = board.find(e => e.name === clean);
+  if(existing){ if(servedCount > existing.served){ existing.served=servedCount; existing.date=new Date().toLocaleDateString(); } }
+  else board.push({ name:clean, served:servedCount, date:new Date().toLocaleDateString() });
+  board.sort((a,b) => b.served - a.served);
+  board.splice(5);
+  localStorage.setItem(lsKey(themeKey), JSON.stringify(board));
+}
+
+// ── Game state ────────────────────────────────────────────────────────────────
+let screen     = 'menu'; // 'menu'|'rules'|'name'|'playing'|'gameover'
+let theme      = null;
+let stations   = [];
+let served     = 0;   // customers successfully served this run
+let lives      = 3;
+let timeLeft   = GAME_TIME;
+let endReason  = 'time'; // 'time' or 'lives'
+let customers  = [], custId = 0;
+let particles  = [];
+let spawnTimer = 0, spawnInterval = 4200;
+let lastT      = 0;
+let mouseX = -1, mouseY = -1;
+let playerName = '';
+let scoreSaved = false;
+const player = { x:W/2, y:360, r:16, speed:3.8, holding:[] };
+const keys = {};
+
+// ── Input ─────────────────────────────────────────────────────────────────────
+window.addEventListener('keydown', e => {
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)) e.preventDefault();
+  keys[e.key] = true;
+
+  // Name entry screen
+  if(screen === 'name') {
+    if(e.key === 'Backspace')  { playerName = playerName.slice(0,-1); return; }
+    if(e.key === 'Escape')     { screen = 'rules'; return; }
+    if(e.key === 'Enter')      { if(playerName.trim()) beginGame(); return; }
+    if(e.key.length===1 && /^[a-zA-Z0-9_ ]$/.test(e.key) && playerName.length<12)
+      playerName += e.key.toUpperCase();
+    return;
+  }
+
+  if(e.key==='Enter' || e.key===' ') {
+    if(screen==='rules')    { screen='name'; return; }
+    if(screen==='gameover') { screen='menu'; return; }
+    if(screen==='playing')  { tryInteract(); }
+  }
+});
+window.addEventListener('keyup', e => { keys[e.key]=false; });
+canvas.addEventListener('mousemove', e => {
+  const r=canvas.getBoundingClientRect();
+  mouseX=(e.clientX-r.left)*(W/r.width);
+  mouseY=(e.clientY-r.top)*(H/r.height);
+});
+canvas.addEventListener('click', e => {
+  const r=canvas.getBoundingClientRect();
+  const mx=(e.clientX-r.left)*(W/r.width);
+  const my=(e.clientY-r.top)*(H/r.height);
+  if(screen==='menu')     { clickMenu(mx,my); return; }
+  if(screen==='rules')    { screen='name'; return; }
+  if(screen==='name')     { if(playerName.trim()) beginGame(); return; }
+  if(screen==='gameover') { screen='menu'; return; }
+  if(screen==='playing')  { tryInteract(); }
+});
+
+// ── Menu card layout ──────────────────────────────────────────────────────────
+function getCards() {
+  const cw=336, ch=148, gap=20;
+  const sx=W/2-cw-gap/2, sy=200;
+  return THEME_LIST.map((k,i)=>({
+    key:k, th:THEMES[k],
+    x: sx+(i%2)*(cw+gap),
+    y: sy+Math.floor(i/2)*(ch+gap),
+    w:cw, h:ch,
+  }));
+}
+function clickMenu(mx,my) {
+  for(const c of getCards()) {
+    if(mx>=c.x&&mx<=c.x+c.w&&my>=c.y&&my<=c.y+c.h) {
+      theme=c.th; screen='rules'; return;
+    }
+  }
+}
+
+// ── Build food stations ───────────────────────────────────────────────────────
+function buildStations() {
+  const fkeys=Object.keys(theme.foods), n=fkeys.length;
+  const pad=100, gap=(W-pad*2)/(n-1);
+  stations=fkeys.map((fk,i)=>({food:fk, x:pad+i*gap, y:SHELF_Y}));
+}
+
+// ── Start game ────────────────────────────────────────────────────────────────
+function beginGame() {
+  buildStations();
+  served=0; lives=3; customers=[]; particles=[];
+  timeLeft=GAME_TIME; scoreSaved=false; endReason='time';
+  player.x=W/2; player.y=360; player.holding=[];
+  spawnTimer=0; spawnInterval=4200;
+  screen='playing';
+  spawnCustomer();
+}
+
+// ── Customers ─────────────────────────────────────────────────────────────────
+function genOrder() {
+  const fkeys=Object.keys(theme.foods);
+  if(fkeys.length>=2 && Math.random()<0.38) {
+    const sh=[...fkeys].sort(()=>Math.random()-.5);
+    return [sh[0],sh[1]];
+  }
+  return [fkeys[Math.floor(Math.random()*fkeys.length)]];
+}
+function spawnCustomer() {
+  const used=customers.map(c=>c.x);
+  const free=SLOTS.filter(s=>!used.some(u=>Math.abs(u-s)<30));
+  if(!free.length) return;
+  const sx=free[Math.floor(Math.random()*free.length)];
+  const order=genOrder();
+  const maxP=Math.max(8000,18000-served*200);
+  customers.push({
+    id:custId++, x:sx, y:CUST_Y,
+    order, patience:maxP, maxPat:maxP,
+    state:'waiting', timer:0,
+    color:['#818cf8','#f472b6','#fb923c','#34d399','#38bdf8'][custId%5],
+    hair: ['#78350f','#1e3a5f','#831843','#14532d','#1c1917'][custId%5],
+  });
+}
+
+// ── Interaction ───────────────────────────────────────────────────────────────
+function tryInteract() {
+  for(const c of customers) {
+    if(c.state!=='waiting') continue;
+    if(Math.hypot(player.x-c.x, player.y-(COUNTER_Y+38))<player.r+52) {
+      serve(c); return;
+    }
+  }
+  for(const st of stations) {
+    if(Math.hypot(player.x-st.x, player.y-st.y)<player.r+58) {
+      if(player.holding.length<MAX_CARRY) {
+        player.holding.push(st.food);
+        pop(st.x,st.y-30,theme.foods[st.food].emoji);
+      } else { pop(player.x,player.y-60,'🚫'); }
+      return;
+    }
+  }
+}
+function serve(c) {
+  if(!player.holding.length) return;
+  const held=[...player.holding];
+  const allFound=c.order.every(need=>{ const i=held.indexOf(need); if(i===-1)return false; held.splice(i,1); return true; });
+  if(allFound) {
+    served++;
+    c.state='happy'; c.timer=1300;
+    pop(c.x,c.y-28,'⭐'); if(c.order.length>1) pop(c.x+16,c.y-8,'⭐');
+  } else {
+    c.state='wrong'; c.timer=900;
+    pop(c.x,c.y-24,'❌');
+  }
+  player.holding=[];
+}
+function pop(x,y,emoji){ particles.push({x,y,vy:-1.5,life:1.2,emoji}); }
+
+// ── Update ────────────────────────────────────────────────────────────────────
+function update(dt) {
+  if(keys['ArrowLeft'])  player.x-=player.speed;
+  if(keys['ArrowRight']) player.x+=player.speed;
+  if(keys['ArrowUp'])    player.y-=player.speed;
+  if(keys['ArrowDown'])  player.y+=player.speed;
+  player.x=Math.max(player.r,     Math.min(W-player.r,  player.x));
+  player.y=Math.max(COUNTER_Y+28, Math.min(H-12,        player.y));
+
+  // Timer countdown
+  timeLeft-=dt;
+  if(timeLeft<=0){ timeLeft=0; endReason='time'; endGame(); return; }
+
+  spawnTimer+=dt;
+  if(spawnTimer>=spawnInterval && customers.filter(c=>c.state==='waiting').length<4) {
+    spawnCustomer(); spawnTimer=0; spawnInterval=Math.max(1800,spawnInterval-40);
+  }
+  for(let i=customers.length-1;i>=0;i--) {
+    const c=customers[i];
+    if(c.state==='waiting') {
+      c.patience-=dt;
+      if(c.patience<=0) { c.state='sad'; c.timer=1200; pop(c.x,c.y-20,'😢'); lives--; if(lives<=0){ endReason='lives'; endGame(); return; } }
+    } else { c.timer-=dt; if(c.timer<=0) customers.splice(i,1); }
+  }
+  for(let i=particles.length-1;i>=0;i--) {
+    const p=particles[i]; p.y+=p.vy; p.life-=dt/1000; if(p.life<=0) particles.splice(i,1);
+  }
+}
+function endGame() {
+  if(!scoreSaved){ saveBoard(theme.key, playerName, served); scoreSaved=true; }
+  screen='gameover';
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+//  DRAW
+// ═══════════════════════════════════════════════════════════════════════════════
+function loop(ts) {
+  const dt=Math.min(ts-lastT,50); lastT=ts;
+  ctx.clearRect(0,0,W,H);
+  if(screen==='menu')     drawMenu();
+  else if(screen==='rules') drawRules();
+  else if(screen==='name')  drawNameEntry();
+  else { if(screen==='playing') update(dt); drawGame(); if(screen==='gameover') drawGameOver(); }
+  requestAnimationFrame(loop);
+}
+
+// ── Menu ─────────────────────────────────────────────────────────────────────
+function drawMenu() {
+  const g=ctx.createLinearGradient(0,0,0,H); g.addColorStop(0,'#0f172a'); g.addColorStop(1,'#1e293b');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+
+  // Decorative sun rays
+  ctx.save();
+  ctx.translate(W/2, 72);
+  for(let i=0;i<12;i++){
+    ctx.save(); ctx.rotate(i*Math.PI/6);
+    ctx.fillStyle=`rgba(251,191,36,${0.04+0.02*Math.sin(Date.now()/800+i)})`;
+    ctx.fillRect(-3,18,6,55); ctx.restore();
+  }
+  ctx.restore();
+
+  ctx.textAlign='center';
+  ctx.shadowColor='#f59e0b'; ctx.shadowBlur=30;
+  ctx.fillStyle='#FCD34D'; ctx.font='bold 48px Arial';
+  ctx.fillText('☀️  Swift with the Sun', W/2, 82);
+  ctx.shadowBlur=0;
+  ctx.fillStyle='#94a3b8'; ctx.font='18px Arial';
+  ctx.fillText('Serve as many customers as you can in 1:30!', W/2, 118);
+  ctx.fillStyle='#475569'; ctx.font='14px Arial';
+  ctx.fillText('Choose your menu theme to begin', W/2, 145);
+
+  for(const c of getCards()) {
+    const th=c.th;
+    const hover=mouseX>=c.x&&mouseX<=c.x+c.w&&mouseY>=c.y&&mouseY<=c.y+c.h;
+    ctx.save();
+    if(hover){ctx.shadowColor=th.accent;ctx.shadowBlur=26;}
+    ctx.fillStyle=th.cardBg;
+    ctx.beginPath();ctx.roundRect(c.x,c.y,c.w,c.h,14);ctx.fill();
+    ctx.strokeStyle=hover?th.accent:'rgba(255,255,255,0.12)';
+    ctx.lineWidth=hover?3:1.5;
+    ctx.beginPath();ctx.roundRect(c.x,c.y,c.w,c.h,14);ctx.stroke();
+    ctx.restore();
+
+    ctx.font='38px serif'; ctx.textAlign='center';
+    ctx.fillText(th.icon, c.x+54, c.y+66);
+    ctx.fillStyle='#fff'; ctx.font='bold 17px Arial';
+    ctx.fillText(th.name, c.x+c.w/2+18, c.y+32);
+    ctx.fillStyle=th.accent; ctx.font='bold 12px Arial';
+    ctx.fillText(th.sub.toUpperCase(), c.x+c.w/2+18, c.y+52);
+
+    // Best score badge
+    const board=loadBoard(th.key);
+    if(board.length>0){
+      ctx.fillStyle='rgba(255,255,255,0.08)';
+      ctx.beginPath();ctx.roundRect(c.x+c.w/2+18-72,c.y+62,144,22,6);ctx.fill();
+      ctx.fillStyle='#fbbf24'; ctx.font='bold 11px Arial';
+      ctx.fillText('🏆 Best: '+board[0].served+' served  by '+board[0].name, c.x+c.w/2+18, c.y+77);
+    }
+
+    const fkeys=Object.keys(th.foods); ctx.font='24px serif';
+    const fw=fkeys.length*32, fx0=c.x+c.w/2+18-fw/2+16;
+    fkeys.forEach((fk,i)=>ctx.fillText(th.foods[fk].emoji,fx0+i*32,c.y+112));
+  }
+  ctx.fillStyle='#475569'; ctx.font='13px Arial'; ctx.textAlign='center';
+  ctx.fillText('Click a menu to continue', W/2, H-22);
+}
+
+// ── Rules screen ─────────────────────────────────────────────────────────────
+function drawRules() {
+  const g=ctx.createLinearGradient(0,0,0,H); g.addColorStop(0,'#0f172a'); g.addColorStop(1,'#1e293b');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+
+  ctx.fillStyle='rgba(255,255,255,0.05)';
+  ctx.beginPath();ctx.roundRect(W/2-318,52,636,476,18);ctx.fill();
+  ctx.strokeStyle=theme.accent; ctx.lineWidth=2;
+  ctx.beginPath();ctx.roundRect(W/2-318,52,636,476,18);ctx.stroke();
+
+  ctx.textAlign='center';
+  ctx.fillStyle=theme.accent; ctx.font='bold 28px Arial';
+  ctx.fillText(theme.icon+'  '+theme.name+'  '+theme.icon, W/2, 98);
+  ctx.fillStyle='#cbd5e1'; ctx.font='15px Arial';
+  ctx.fillText('1 minute 30 seconds · serve as many customers as possible!', W/2, 124);
+
+  const rules=[
+    ['🎮', 'Move',         'Use the Arrow keys to walk your chef around the store floor.'],
+    ['🛒', 'Pick up food', 'Stand near a food station, then Click or press Space to grab it.'],
+    ['🗂️', 'Carry tray',   'You can carry up to '+MAX_CARRY+' items at once on your tray!'],
+    ['🍽️', 'Serve',        'Walk to the counter, stand near a customer, then Click / Space.'],
+    ['✅', 'Full order',   'You MUST hold every item a customer ordered before serving.'],
+    ['x2', 'Multi-order',  'Some customers want 2 items — pick both up before you serve!'],
+    ['⏱️', 'Timer',        '90 seconds on the clock — your score = customers served!'],
+    ['❤️', 'Lives',        'You have 3 hearts. Lose all 3 early and the shift ends!'],
+  ];
+
+  let ry=162;
+  for(const [icon,title,desc] of rules) {
+    ctx.font='18px serif'; ctx.textAlign='left';
+    ctx.fillText(icon, W/2-298, ry);
+    ctx.fillStyle='#f1f5f9'; ctx.font='bold 13px Arial';
+    ctx.fillText(title+':', W/2-268, ry-1);
+    ctx.fillStyle='#94a3b8'; ctx.font='13px Arial';
+    ctx.fillText(desc, W/2-268, ry+15);
+    ry+=42;
+  }
+
+  const fkeys=Object.keys(theme.foods);
+  ctx.fillStyle='#64748b'; ctx.font='bold 13px Arial'; ctx.textAlign='center';
+  ctx.fillText("Today's menu:", W/2, ry+8);
+  const fw2=fkeys.length*52, fx2=W/2-fw2/2+26;
+  fkeys.forEach((fk,i)=>{
+    ctx.font='28px serif'; ctx.fillText(theme.foods[fk].emoji,fx2+i*52,ry+40);
+    ctx.fillStyle='#94a3b8'; ctx.font='11px Arial'; ctx.textAlign='center';
+    ctx.fillText(theme.foods[fk].label,fx2+i*52,ry+56);
+  });
+
+  const blink=Math.floor(Date.now()/550)%2;
+  ctx.fillStyle=blink?'#4ade80':'#86efac'; ctx.font='bold 20px Arial'; ctx.textAlign='center';
+  ctx.fillText('▶  Press ENTER / SPACE or click to enter your name!', W/2, H-26);
+}
+
+// ── Name entry screen ─────────────────────────────────────────────────────────
+function drawNameEntry() {
+  const g=ctx.createLinearGradient(0,0,0,H); g.addColorStop(0,'#0f172a'); g.addColorStop(1,'#1e293b');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+
+  ctx.textAlign='center';
+  ctx.fillStyle=theme.accent; ctx.font='bold 28px Arial';
+  ctx.fillText(theme.icon + '  ' + theme.name, W/2, 90);
+
+  ctx.fillStyle='#f1f5f9'; ctx.font='bold 24px Arial';
+  ctx.fillText('Enter your name for the leaderboard', W/2, 160);
+
+  // Input box
+  const bw=340, bh=56, bx=W/2-bw/2, by=198;
+  ctx.fillStyle='rgba(255,255,255,0.08)';
+  ctx.beginPath();ctx.roundRect(bx,by,bw,bh,10);ctx.fill();
+  ctx.strokeStyle=theme.accent; ctx.lineWidth=2.5;
+  ctx.beginPath();ctx.roundRect(bx,by,bw,bh,10);ctx.stroke();
+
+  const cursor = Math.floor(Date.now()/500)%2===0 ? '|' : '';
+  ctx.fillStyle='#fff'; ctx.font='bold 26px Arial'; ctx.textAlign='center';
+  ctx.fillText((playerName||'')+cursor, W/2, by+37);
+
+  ctx.fillStyle='#64748b'; ctx.font='13px Arial';
+  ctx.fillText('Letters, numbers, spaces  ·  max 12 chars', W/2, by+76);
+
+  // Show current leaderboard for this theme
+  const board=loadBoard(theme.key);
+  if(board.length>0){
+    ctx.fillStyle='rgba(255,255,255,0.05)';
+    ctx.beginPath();ctx.roundRect(W/2-220,310,440,200,14);ctx.fill();
+    ctx.strokeStyle='rgba(255,255,255,0.1)'; ctx.lineWidth=1;
+    ctx.beginPath();ctx.roundRect(W/2-220,310,440,200,14);ctx.stroke();
+
+    ctx.fillStyle='#fbbf24'; ctx.font='bold 14px Arial'; ctx.textAlign='center';
+    ctx.fillText('🏆  ' + theme.name.toUpperCase() + ' LEADERBOARD', W/2, 336);
+    for(let i=0;i<board.length;i++){
+      const e=board[i], y=362+i*28;
+      ctx.fillStyle=i===0?'#fbbf24':i===1?'#94a3b8':i===2?'#b45309':'#475569';
+      ctx.font=`bold ${i===0?15:13}px Arial`; ctx.textAlign='left';
+      ctx.fillText(['🥇','🥈','🥉','4.','5.'][i], W/2-200, y);
+      ctx.fillStyle='#f1f5f9'; ctx.font=`${i===0?'bold ':''  }13px Arial`;
+      ctx.fillText(e.name, W/2-172, y);
+      ctx.fillStyle=theme.accent; ctx.textAlign='right';
+      ctx.fillText(e.served+' served', W/2+200, y);
+    }
+  }
+
+  const canStart = playerName.trim().length > 0;
+  const blink2=Math.floor(Date.now()/550)%2;
+  ctx.fillStyle=canStart?(blink2?'#4ade80':'#86efac'):'#475569';
+  ctx.font='bold 20px Arial'; ctx.textAlign='center';
+  ctx.fillText(canStart?'▶  Press ENTER or click to start!':'Type your name to begin…', W/2, H-26);
+
+  ctx.fillStyle='#334155'; ctx.font='13px Arial';
+  ctx.fillText('ESC to go back', W/2, H-6);
+}
+
+// ── Game scene ────────────────────────────────────────────────────────────────
+function drawGame() {
+  drawBackground();
+  drawShelf();
+  stations.forEach(st=>drawStation(st));
+  customers.forEach(c=>drawCustomer(c));
+  drawPlayer();
+  particles.forEach(p=>{
+    ctx.save(); ctx.globalAlpha=Math.max(0,p.life/1.2);
+    ctx.font='24px serif'; ctx.textAlign='center'; ctx.fillText(p.emoji,p.x,p.y); ctx.restore();
+  });
+  drawUI();
+}
+
+function drawBackground() {
+  const tg=ctx.createLinearGradient(0,UI_H,0,COUNTER_Y);
+  tg.addColorStop(0,theme.wall); tg.addColorStop(1,theme.wall2);
+  ctx.fillStyle=tg; ctx.fillRect(0,UI_H,W,COUNTER_Y-UI_H);
+
+  drawPot(55,UI_H+33); drawPot(765,UI_H+33);
+  ctx.fillStyle='#bae6fd'; ctx.fillRect(W/2-70,UI_H+10,140,88);
+  ctx.fillStyle='rgba(255,255,255,.35)'; ctx.fillRect(W/2-70,UI_H+10,68,42);
+  ctx.strokeStyle='#78350f'; ctx.lineWidth=4; ctx.strokeRect(W/2-70,UI_H+10,140,88);
+  ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(W/2,UI_H+10); ctx.lineTo(W/2,UI_H+98);
+  ctx.moveTo(W/2-70,UI_H+54); ctx.lineTo(W/2+70,UI_H+54); ctx.stroke();
+
+  const fg=ctx.createLinearGradient(0,COUNTER_Y,0,H);
+  fg.addColorStop(0,theme.floor); fg.addColorStop(1,theme.floor2);
+  ctx.fillStyle=fg; ctx.fillRect(0,COUNTER_Y,W,H-COUNTER_Y);
+  ctx.strokeStyle='rgba(0,0,0,.06)'; ctx.lineWidth=1;
+  for(let x=0;x<W;x+=64){ctx.beginPath();ctx.moveTo(x,COUNTER_Y);ctx.lineTo(x,H);ctx.stroke();}
+  for(let y=COUNTER_Y;y<H;y+=64){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+
+  ctx.fillStyle=theme.cnt;  ctx.fillRect(0,COUNTER_Y-10,W,22);
+  ctx.fillStyle=theme.cnt2; ctx.fillRect(0,COUNTER_Y-10,W,10);
+  ctx.fillStyle='rgba(255,255,255,.2)'; ctx.fillRect(0,COUNTER_Y-10,W,4);
+}
+function drawPot(x,y) {
+  ctx.fillStyle=theme.accent||'#4d7c0f';
+  ctx.beginPath();ctx.arc(x,y,13,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#78350f'; ctx.fillRect(x-11,y+11,22,10);
+  ctx.beginPath();ctx.ellipse(x,y+11,13,5,0,0,Math.PI*2);ctx.fill();
+}
+function drawShelf() {
+  ctx.fillStyle=theme.cnt;
+  ctx.beginPath();ctx.roundRect(28,SHELF_Y-54,W-56,86,10);ctx.fill();
+  ctx.fillStyle=theme.cnt2;
+  ctx.beginPath();ctx.roundRect(28,SHELF_Y-54,W-56,12,[10,10,0,0]);ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,.1)';
+  ctx.beginPath();ctx.roundRect(28,SHELF_Y-54,W-56,4,[10,10,0,0]);ctx.fill();
+}
+function drawStation(st) {
+  const f=theme.foods[st.food];
+  const near=Math.hypot(player.x-st.x,player.y-st.y)<player.r+62;
+  ctx.save();
+  if(near){ctx.shadowColor=f.glow;ctx.shadowBlur=22;}
+  ctx.fillStyle=f.bg; ctx.strokeStyle=f.border; ctx.lineWidth=near?3.5:2;
+  ctx.beginPath();ctx.roundRect(st.x-48,st.y-42,96,72,12);ctx.fill();ctx.stroke();
+  ctx.font='34px serif'; ctx.textAlign='center'; ctx.fillText(f.emoji,st.x,st.y+8);
+  ctx.font='bold 11px Arial'; ctx.fillStyle=f.border; ctx.fillText(f.label,st.x,st.y+32);
+  if(near){
+    const full=player.holding.length>=MAX_CARRY;
+    ctx.fillStyle=full?'#ef4444':'#fff'; ctx.font='bold 11px Arial';
+    ctx.fillText(full?'FULL ('+MAX_CARRY+'/'+MAX_CARRY+')':'CLICK to grab',st.x,st.y-50);
+  }
+  ctx.restore();
+}
+function drawCustomer(c) {
+  const cx=c.x, cy=c.y;
+  ctx.save();
+  if(c.state==='happy'){const w=Math.sin(Date.now()/70)*5;ctx.translate(cx+w,cy);ctx.translate(-cx,-cy);}
+
+  ctx.fillStyle=c.color; ctx.beginPath();ctx.roundRect(cx-15,cy+12,30,40,8);ctx.fill();
+  ctx.fillStyle='#fde68a'; ctx.beginPath();ctx.arc(cx,cy,18,0,Math.PI*2);ctx.fill();
+  ctx.strokeStyle='rgba(0,0,0,.12)';ctx.lineWidth=1;ctx.stroke();
+  ctx.fillStyle=c.hair; ctx.beginPath();ctx.arc(cx,cy-8,18,Math.PI,0);ctx.fill();
+  ctx.fillStyle='#333';
+  ctx.beginPath();ctx.arc(cx-5.5,cy-3,2.5,0,Math.PI*2);ctx.fill();
+  ctx.beginPath();ctx.arc(cx+5.5,cy-3,2.5,0,Math.PI*2);ctx.fill();
+  ctx.strokeStyle='#333'; ctx.lineWidth=2;
+  if(c.state==='happy')                      {ctx.beginPath();ctx.arc(cx,cy+5,7,.1,Math.PI-.1);ctx.stroke();}
+  else if(c.state==='sad'||c.state==='wrong'){ctx.beginPath();ctx.arc(cx,cy+12,7,Math.PI+.1,-.1);ctx.stroke();}
+  else {ctx.lineWidth=1.5;ctx.beginPath();ctx.arc(cx,cy+7,4,.2,Math.PI-.2);ctx.stroke();}
+
+  if(c.state==='waiting') {
+    const n=c.order.length, bw=n===1?46:76, bh=38;
+    ctx.fillStyle='#fff'; ctx.strokeStyle='#475569'; ctx.lineWidth=2;
+    ctx.beginPath();ctx.roundRect(cx-bw/2,cy-68,bw,bh,9);ctx.fill();ctx.stroke();
+    ctx.beginPath();ctx.moveTo(cx-5,cy-31);ctx.lineTo(cx,cy-22);ctx.lineTo(cx+5,cy-31);
+    ctx.fillStyle='#fff';ctx.fill();ctx.strokeStyle='#475569';ctx.lineWidth=1;ctx.stroke();
+    ctx.font='22px serif'; ctx.textAlign='center';
+    if(n===1) ctx.fillText(theme.foods[c.order[0]].emoji, cx, cy-40);
+    else { ctx.fillText(theme.foods[c.order[0]].emoji,cx-15,cy-40); ctx.fillText(theme.foods[c.order[1]].emoji,cx+15,cy-40); }
+    if(n>1){ctx.fillStyle='#FFD700';ctx.font='bold 10px Arial';ctx.fillText('x2',cx+bw/2+2,cy-60);}
+    const bpw=52, pct=c.patience/c.maxPat;
+    const col=pct>.55?'#4ade80':pct>.28?'#facc15':'#ef4444';
+    ctx.fillStyle='rgba(0,0,0,.22)'; ctx.beginPath();ctx.roundRect(cx-bpw/2,cy+58,bpw,7,3);ctx.fill();
+    ctx.fillStyle=col; ctx.beginPath();ctx.roundRect(cx-bpw/2,cy+58,bpw*pct,7,3);ctx.fill();
+  }
+  ctx.restore();
+}
+function drawPlayer() {
+  const px=player.x, py=player.y;
+  ctx.save();
+  ctx.fillStyle='rgba(0,0,0,.15)';
+  ctx.beginPath();ctx.ellipse(px,py+player.r+6,player.r*.9,5,0,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#1e3a5f'; ctx.fillRect(px-10,py+2,9,22); ctx.fillRect(px+1,py+2,9,22);
+  ctx.fillStyle='#0f172a';
+  ctx.beginPath();ctx.roundRect(px-12,py+21,11,8,3);ctx.fill();
+  ctx.beginPath();ctx.roundRect(px+1, py+21,11,8,3);ctx.fill();
+  ctx.fillStyle='#2563eb'; ctx.beginPath();ctx.roundRect(px-14,py-14,28,22,6);ctx.fill();
+  ctx.fillStyle='#f1f5f9'; ctx.beginPath();ctx.roundRect(px-8,py-10,16,18,4);ctx.fill();
+  ctx.strokeStyle='#cbd5e1';ctx.lineWidth=1;ctx.beginPath();ctx.roundRect(px-8,py-10,16,18,4);ctx.stroke();
+  ctx.fillStyle='#fde68a'; ctx.beginPath();ctx.arc(px,py-24,14,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#fff';
+  ctx.beginPath();ctx.roundRect(px-11,py-46,22,18,4);ctx.fill();
+  ctx.beginPath();ctx.ellipse(px,py-46,13.5,6,0,0,Math.PI*2);ctx.fill();
+  ctx.strokeStyle='#e2e8f0';ctx.lineWidth=1;ctx.beginPath();ctx.roundRect(px-11,py-46,22,18,4);ctx.stroke();
+  ctx.fillStyle='#333';
+  ctx.beginPath();ctx.arc(px-4,py-25,2,0,Math.PI*2);ctx.fill();
+  ctx.beginPath();ctx.arc(px+4,py-25,2,0,Math.PI*2);ctx.fill();
+  ctx.strokeStyle='#444';ctx.lineWidth=1.5;ctx.beginPath();ctx.arc(px,py-20,4,.2,Math.PI-.2);ctx.stroke();
+
+  const held=player.holding;
+  if(held.length>0) {
+    const ew=28, tw=held.length*ew;
+    const tx=px-tw/2;
+    ctx.fillStyle='rgba(255,255,255,.88)';
+    ctx.beginPath();ctx.roundRect(tx-5,py-74,tw+10,28,7);ctx.fill();
+    ctx.strokeStyle='#94a3b8';ctx.lineWidth=1;
+    ctx.beginPath();ctx.roundRect(tx-5,py-74,tw+10,28,7);ctx.stroke();
+    ctx.font='20px serif'; ctx.textAlign='center';
+    held.forEach((fk,i)=>ctx.fillText(theme.foods[fk].emoji,tx+ew/2+i*ew,py-52));
+    ctx.fillStyle='#64748b'; ctx.font='10px Arial'; ctx.textAlign='left';
+    ctx.fillText(held.length+'/'+MAX_CARRY, tx+tw+8, py-58);
+  }
+
+  for(const c of customers) {
+    if(c.state!=='waiting') continue;
+    if(Math.hypot(player.x-c.x,player.y-(COUNTER_Y+38))<player.r+54) {
+      const hasAll = held.length>0 && c.order.every(n=>held.includes(n));
+      const label  = held.length===0?'Pick up food first!':hasAll?'✓ SERVE':'Need more items!';
+      const col    = held.length===0?'#94a3b8':hasAll?'#4ade80':'#f87171';
+      ctx.font='bold 13px Arial'; ctx.textAlign='center'; ctx.fillStyle=col;
+      ctx.fillText(label,px,py-88);
+    }
+  }
+  ctx.restore();
+}
+
+function drawUI() {
+  ctx.fillStyle='rgba(15,23,42,.94)'; ctx.fillRect(0,0,W,UI_H);
+  ctx.fillStyle='rgba(255,255,255,.06)'; ctx.fillRect(0,UI_H-2,W,2);
+
+  // Left: theme + served count
+  ctx.fillStyle=theme.accent; ctx.font='bold 12px Arial'; ctx.textAlign='left';
+  ctx.fillText(theme.icon+' '+theme.sub, 14, 20);
+  ctx.fillStyle='#4ade80'; ctx.font='bold 22px Arial';
+  ctx.fillText('✓ '+served+' served', 14, 46);
+
+  // Center: timer
+  const secs=Math.ceil(timeLeft/1000);
+  const mm=Math.floor(secs/60), ss=secs%60;
+  const timerStr=(mm>0?mm+':':'')+(ss<10&&mm>0?'0':'')+ss;
+  const urgent=timeLeft<10000;
+  const pulse=urgent&&Math.floor(Date.now()/300)%2===0;
+  ctx.textAlign='center';
+  if(urgent){ ctx.shadowColor='#ef4444'; ctx.shadowBlur=18; }
+  ctx.fillStyle=urgent?(pulse?'#ef4444':'#fca5a5'):'#f1f5f9';
+  ctx.font=`bold ${urgent?32:28}px Arial`;
+  ctx.fillText('⏱ '+timerStr, W/2, 42);
+  ctx.shadowBlur=0;
+
+  // Timer bar
+  const pct=timeLeft/GAME_TIME;
+  const barW=180, barX=W/2-barW/2;
+  ctx.fillStyle='rgba(255,255,255,.1)'; ctx.beginPath();ctx.roundRect(barX,48,barW,5,2);ctx.fill();
+  const barCol=pct>0.4?'#4ade80':pct>0.2?'#facc15':'#ef4444';
+  ctx.fillStyle=barCol; ctx.beginPath();ctx.roundRect(barX,48,barW*pct,5,2);ctx.fill();
+
+  // Right: lives
+  ctx.fillStyle='#f1f5f9'; ctx.font='20px Arial'; ctx.textAlign='right';
+  ctx.fillText('❤️'.repeat(lives)+'🖤'.repeat(Math.max(0,3-lives)), W-14, 42);
+
+  // Mini order queue
+  const waiting=customers.filter(c=>c.state==='waiting');
+  if(waiting.length){
+    ctx.fillStyle='#475569'; ctx.font='10px Arial'; ctx.textAlign='right';
+    ctx.fillText('WAITING', W-14-waiting.length*40-4, 14);
+    waiting.forEach((c,i)=>{
+      const ox=W-14-(waiting.length-1-i)*42;
+      ctx.fillStyle=c.color; ctx.beginPath();ctx.arc(ox-18,16,13,0,Math.PI*2);ctx.fill();
+      ctx.font='11px serif'; ctx.textAlign='center';
+      if(c.order.length===1) ctx.fillText(theme.foods[c.order[0]].emoji,ox-18,20);
+      else { ctx.fillText(theme.foods[c.order[0]].emoji,ox-24,18); ctx.fillText(theme.foods[c.order[1]].emoji,ox-12,18); }
+    });
+  }
+}
+
+// ── Game Over / Leaderboard ───────────────────────────────────────────────────
+function drawGameOver() {
+  ctx.fillStyle='rgba(0,0,0,.82)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+
+  // Title
+  const title = endReason==='lives' ? '💔 Store Closed Early!' : '⏰ Time\'s Up!';
+  ctx.shadowColor=endReason==='lives'?'#7f1d1d':'#1e3a5f'; ctx.shadowBlur=24;
+  ctx.fillStyle=endReason==='lives'?'#ef4444':'#60a5fa'; ctx.font='bold 46px Arial';
+  ctx.fillText(title, W/2, 80);
+  ctx.shadowBlur=0;
+
+  // Result
+  ctx.fillStyle='#FCD34D'; ctx.font='bold 30px Arial';
+  ctx.fillText(playerName + ' served ' + served + ' customer'+(served!==1?'s':'')+'!', W/2, 130);
+
+  const rank=['Apprentice Chef 🧑‍🍳','Sous Chef 👨‍🍳','Head Chef 🏅','Master Chef ⭐','Legendary Chef 🏆'];
+  const ri=Math.min(4,Math.floor(served/3));
+  ctx.fillStyle='#94a3b8'; ctx.font='20px Arial';
+  ctx.fillText(rank[ri], W/2, 165);
+
+  // Leaderboard
+  const board=loadBoard(theme.key);
+  const boxX=W/2-230, boxY=188, boxW=460, boxH=240;
+  ctx.fillStyle='rgba(255,255,255,0.05)';
+  ctx.beginPath();ctx.roundRect(boxX,boxY,boxW,boxH,16);ctx.fill();
+  ctx.strokeStyle=theme.accent; ctx.lineWidth=1.5;
+  ctx.beginPath();ctx.roundRect(boxX,boxY,boxW,boxH,16);ctx.stroke();
+
+  ctx.fillStyle=theme.accent; ctx.font='bold 15px Arial'; ctx.textAlign='center';
+  ctx.fillText('🏆  ' + theme.name.toUpperCase() + ' LEADERBOARD  🏆', W/2, boxY+26);
+
+  // Column headers
+  ctx.fillStyle='#475569'; ctx.font='11px Arial';
+  ctx.textAlign='left';  ctx.fillText('RANK  NAME', boxX+20, boxY+50);
+  ctx.textAlign='right'; ctx.fillText('SERVED    DATE', boxX+boxW-20, boxY+50);
+  ctx.fillStyle='rgba(255,255,255,0.08)'; ctx.fillRect(boxX+16,boxY+54,boxW-32,1);
+
+  for(let i=0;i<board.length;i++){
+    const e=board[i], y=boxY+76+i*34;
+    const isMe = e.name === (playerName.trim()||'CHEF').slice(0,12).toUpperCase() && e.served===served;
+    if(isMe){ ctx.fillStyle='rgba(252,211,77,0.12)'; ctx.beginPath();ctx.roundRect(boxX+12,y-18,boxW-24,28,6);ctx.fill(); }
+    ctx.fillStyle=i===0?'#fbbf24':i===1?'#94a3b8':i===2?'#b45309':'#64748b';
+    ctx.font=`bold ${i===0?16:14}px Arial`; ctx.textAlign='left';
+    ctx.fillText(['🥇','🥈','🥉','4.','5.'][i]+' ', boxX+20, y);
+    ctx.fillStyle=isMe?'#fcd34d':'#f1f5f9'; ctx.font=`${isMe?'bold ':''  }14px Arial`;
+    ctx.fillText(e.name, boxX+58, y);
+    ctx.fillStyle=theme.accent; ctx.textAlign='right'; ctx.font='bold 14px Arial';
+    ctx.fillText(e.served, boxX+boxW-100, y);
+    ctx.fillStyle='#475569'; ctx.font='11px Arial';
+    ctx.fillText(e.date, boxX+boxW-20, y);
+  }
+  if(board.length===0){
+    ctx.fillStyle='#475569'; ctx.font='14px Arial'; ctx.textAlign='center';
+    ctx.fillText('No scores yet — you\'re the first!', W/2, boxY+130);
+  }
+
+  const blink=Math.floor(Date.now()/550)%2;
+  ctx.fillStyle=blink?'#4ade80':'#86efac'; ctx.font='bold 20px Arial'; ctx.textAlign='center';
+  ctx.fillText('Click or press ENTER to choose a menu', W/2, H-24);
+}
+
+// ── Go ────────────────────────────────────────────────────────────────────────
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
